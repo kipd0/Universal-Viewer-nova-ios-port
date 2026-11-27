@@ -93,38 +93,11 @@ Since Horizon WebAssembly mods do not support `[[native.mixin]]`, this mixin has
 
 ## Build (WebAssembly)
 
-Pinned to Horizon `api = "0.2"` build **`f1bb66f`** (`f1bb66f353cf67f2aa4665293fc75c8d91186fc7`, built via the `rdbtCVS/horizon` backup checkout in CI while `horizon-rust/horizon` is unavailable).
+The default build targets Nova-iOS source revision [`6917a41`](https://github.com/kipd0/nova-ios/commit/6917a412ec45b6a0009e024f922b2f8d0e506661) (the successful [Nova WASM IPA build](https://github.com/kipd0/nova-ios/actions/runs/45482316951)). It uses the matching game API, WASM packaging tool and Rust version from that checkout. The public API label `0.2` alone does not guarantee compatible WASM host signatures.
 
-Requires Rust (`rustup`, Rust 1.95+) and `cargo-horizon-mod` for development and building.
+Use [GitHub Actions](https://github.com/kipd0/nova-ios-port/actions/workflows/build-wasm.yml) to build the mod. Download the `universal_viewer-wasm-hmod` artifact and extract `universal_viewer.hmod`. To target another Nova IPA, manually dispatch the workflow with the source repository and the exact commit used to compile that IPA. A floating branch or upstream Horizon SDK may produce an incompatible module.
 
-Install the build tool:
-
-```bash
-cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
-```
-
-Optionally update the SDK pin in `Cargo.toml` to the latest Horizon Nightly:
-
-```bash
-cargo horizon-mod update
-```
-
-Build the WASM module and package the `.hmod`:
-
-```bash
-cargo horizon-mod build --wasm
-```
-
-The build produces:
-
-```text
-mod.wasm
-target/horizon-mod/universal_viewer.hmod
-```
-
-Do not edit the `[wasm]` table in `horizon-mod.toml` manually. The build command generates it automatically.
-
-**Note:** Developers need Rust to compile the mod (or use GitHub Actions via `.github/workflows/build-wasm.yml`). Players do not need Rust, Cargo, or a native compiler to install or run it.
+The workflow stages the mod inside the matching source checkout with a local path to its `horizon-mod-api` crate, then runs `cargo horizon-mod build --wasm` and `cargo horizon-mod check`. No changes to the Nova launcher or a rebuilt IPA are required when the installed IPA matches the chosen source revision. The build generates the `[wasm]` manifest table; do not edit it manually.
 
 ## Install
 
