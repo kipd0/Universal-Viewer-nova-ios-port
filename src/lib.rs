@@ -30,8 +30,6 @@ use std::sync::{Mutex, OnceLock};
 // Tunables
 // ---------------------------------------------------------------------------------------------
 
-/// The shared mod-image slot of the HUD atlas (see `ClientHost::mod_image`).
-const MOD_IMAGE_SPRITE: &str = "horizon/modimage";
 /// A map is always 128 x 128 map pixels.
 const MAP_SIZE: usize = 128;
 /// GUI pixels one map pixel is drawn as.
@@ -51,10 +49,8 @@ const ASKS_PER_TICK: usize = 1;
 const REPLIES_PER_SECOND: u32 = 10;
 /// Ticks between two uploads of the map atlas.
 const UPLOAD_EVERY: u64 = 4;
-/// The mod-image slot is 1024 x 1024 pixels: an 8 x 8 grid of 128 px maps.
-const ATLAS: usize = 1024;
-const CELLS_PER_ROW: usize = ATLAS / MAP_SIZE;
-const CELLS: usize = CELLS_PER_ROW * CELLS_PER_ROW;
+/// Each map has its own dynamic texture. Leave room for atlas padding and other mods.
+const CELLS: usize = 32;
 
 const TEXT_WHITE: u32 = 0xFFFF_FFFF;
 
@@ -112,54 +108,36 @@ static REPLY: Mutex<Option<ToClient<MapData>>> = Mutex::new(None);
 // Client state
 // ---------------------------------------------------------------------------------------------
 
-/// A map whose picture is in the atlas.
+/// A map with its own 128 x 128 dynamic texture; no shared 4 MiB upload.
 struct CachedMap {
-    /// Its cell of the atlas grid.
     cell: usize,
-    /// The atlas generation that wrote it; it shows once an upload at least that new happened.
-    written: u64,
-    /// When it was last drawn (slot or tooltip), to pick a cell to reuse.
     seen: u64,
-    /// Whether its cell has been uploaded at least once: a refresh keeps showing the old
-    /// picture until the new one is up, instead of falling back to the vanilla icon.
     shown: bool,
-    /// A hash of its colour ids, so an unchanged refresh writes and uploads nothing.
     hash: u64,
+    /// Pending pixels; only one map is uploaded per tick.
+    pending: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
 struct Cache {
-    /// Client ticks since the game started, a clock for refreshes and time-outs.
     tick: u64,
     maps: HashMap<i32, CachedMap>,
-    /// When each map was last asked for.
     requested: HashMap<i32, u64>,
-    /// The map whose tooltip was drawn since the last tick.
     hovered: Option<i32>,
-    /// Maps drawn on slot icons since the last tick.
     on_slots: HashSet<i32>,
-    /// Maps still arriving: their colour ids so far and which slices came.
     partial: HashMap<i32, (Vec<u8>, u8)>,
-    /// The `VANILLA` version of each map last copied into the atlas.
     vanilla: HashMap<i32, u64>,
-    /// All map pictures, `ATLAS * ATLAS` RGBA pixels; empty until the first map arrives.
-    atlas: Vec<u8>,
-    /// Bumped on every write into `atlas`.
-    generation: u64,
-    /// The generation last uploaded into the mod-image slot.
-    uploaded: u64,
+    created: HashSet<usize>,
     last_upload: u64,
 }
 
 impl Cache {
-    /// Whether map `id`'s picture is in the uploaded atlas, and its cell.
     fn ready(&self, id: i32) -> Option<usize> {
         let map = self.maps.get(&id)?;
-        (map.shown || map.written <= self.uploaded).then_some(map.cell)
+        map.shown.then_some(map.cell)
     }
 
-    /// Writes map `id`'s pixels into its cell, taking the least recently seen cell if it is new.
-    /// False when the palette is not known yet (nothing stored; try again later).
+    /// Convert a changed map only, and queue its pixels for a later tick.
     fn store(&mut self, id: i32, colors: &[u8]) -> bool {
         let hash = {
             use std::hash::{Hash, Hasher};
@@ -167,65 +145,90 @@ impl Cache {
             colors.hash(&mut h);
             h.finish()
         };
-        let mut shown = false;
-        if let Some(map) = self.maps.get_mut(&id) {
-            if map.hash == hash {
-                return true;
-            }
-            shown = map.shown || map.written <= self.uploaded;
+        if self.maps.get(&id).is_some_and(|map| map.hash == hash) {
+            return true;
         }
-        let Some(rgba) = to_rgba(colors) else {
+        let Some(rgba) = to_rgba(colors) else { return false; };
+        let (cell, shown) = if let Some(map) = self.maps.get(&id) {
+            (map.cell, map.shown)
+        } else {
+            let used: HashSet<usize> = self.maps.values().map(|m| m.cell).collect();
+            let cell = match (0..CELLS).find(|cell| !used.contains(cell)) {
+                Some(free) => free,
+                None => {
+                    let Some((&old, map)) = self.maps.iter().min_by_key(|(_, m)| m.seen) else {
+                        return false;
+                    };
+                    let cell = map.cell;
+                    self.maps.remove(&old);
+                    self.vanilla.remove(&old);
+                    cell
+                }
+            };
+            // A reused cell still contains its previous map until the upload succeeds.
+            (cell, false)
+        };
+        self.maps.insert(id, CachedMap {
+            cell, seen: self.tick, shown, hash, pending: Some(rgba),
+        });
+        true
+    }
+
+    /// At most 65536 bytes through the WASM wire in a single hook (64x smaller
+    /// than the old 1024x1024 shared atlas). Run no other hook work on upload ticks.
+    fn upload_one(&mut self, host: &mut dyn ClientHost) -> bool {
+        if self.tick.saturating_sub(self.last_upload) < UPLOAD_EVERY {
+            return false;
+        }
+        let Some((&id, _)) = self.maps.iter()
+            .filter(|(_, map)| map.pending.is_some())
+            .max_by_key(|(id, map)| (self.hovered == Some(**id), map.seen)) else {
             return false;
         };
-        if self.atlas.is_empty() {
-            self.atlas = vec![0; ATLAS * ATLAS * 4];
-        }
-        let cell = match self.maps.get(&id) {
-            Some(map) => map.cell,
-            None => {
-                let used: HashSet<usize> = self.maps.values().map(|m| m.cell).collect();
-                match (0..CELLS).find(|cell| !used.contains(cell)) {
-                    Some(free) => free,
-                    None => {
-                        let (&old, map) = self
-                            .maps
-                            .iter()
-                            .min_by_key(|(_, m)| m.seen)
-                            .expect("all cells are in use");
-                        let cell = map.cell;
-                        self.maps.remove(&old);
-                        cell
-                    }
+        let map = self.maps.get_mut(&id).expect("selected pending map");
+        let cell = map.cell;
+        let Some(pixels) = map.pending.as_ref() else { return false; };
+        let Ok(texture) = Identifier::parse(&map_sprite(cell)) else { return false; };
+        self.last_upload = self.tick;
+        let side = MAP_SIZE as u32;
+        let result = if self.created.contains(&cell) {
+            host.update_dynamic_texture(&texture, side, side, pixels)
+        } else {
+            host.create_dynamic_texture(&texture, side, side, pixels)
+        };
+        match result {
+            Ok(()) => {
+                self.created.insert(cell);
+                map.shown = true;
+                map.pending = None;
+            }
+            Err(mod_api::DynamicTextureError::Unknown) => {
+                self.created.remove(&cell);
+                map.shown = false;
+            }
+            Err(mod_api::DynamicTextureError::NameTaken) => {
+                self.created.insert(cell);
+            }
+            Err(_) => {
+                // If texture capacity is unavailable, keep the rest of the mod working.
+                // A future server refresh can queue this map again.
+                map.pending = None;
+                if !map.shown {
+                    self.maps.remove(&id);
+                    self.vanilla.remove(&id);
                 }
             }
-        };
-        let (cx, cy) = (cell % CELLS_PER_ROW, cell / CELLS_PER_ROW);
-        let row = MAP_SIZE * 4;
-        for y in 0..MAP_SIZE {
-            let at = ((cy * MAP_SIZE + y) * ATLAS + cx * MAP_SIZE) * 4;
-            self.atlas[at..at + row].copy_from_slice(&rgba[y * row..(y + 1) * row]);
         }
-        self.generation += 1;
-        let seen = self.tick;
-        self.maps.insert(
-            id,
-            CachedMap {
-                cell,
-                written: self.generation,
-                seen,
-                shown,
-                hash,
-            },
-        );
         true
     }
 }
 
-/// The source rectangle of atlas cell `cell`.
-fn cell_rect(cell: usize) -> [f32; 4] {
-    let size = MAP_SIZE as f32;
-    let (cx, cy) = (cell % CELLS_PER_ROW, cell / CELLS_PER_ROW);
-    [cx as f32 * size, cy as f32 * size, size, size]
+fn map_sprite(cell: usize) -> String {
+    format!("universal_viewer:map/{cell}")
+}
+
+fn cell_rect(_cell: usize) -> [f32; 4] {
+    [0.0, 0.0, MAP_SIZE as f32, MAP_SIZE as f32]
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
@@ -993,7 +996,7 @@ fn draw_framed_map(
     }
     let (ix, iy) = (fx + rim, fy + rim);
     draw.sprite(
-        MOD_IMAGE_SPRITE,
+        &map_sprite(cell),
         cell_rect(cell),
         [ix, iy, image, image],
         None,
@@ -1073,7 +1076,7 @@ fn draw_slot_map(draw: &mut dyn DrawContext, at: [f32; 2], id: i32, count: u32) 
     };
     let [x, y] = at;
     draw.fill([x, y, 16.0, 16.0], MAP_PAPER);
-    draw.sprite(MOD_IMAGE_SPRITE, cell_rect(cell), [x, y, 16.0, 16.0], None);
+    draw.sprite(&map_sprite(cell), cell_rect(cell), [x, y, 16.0, 16.0], None);
     if count > 1 {
         let text = count.to_string();
         let width = draw.text_width(&text);
@@ -2029,6 +2032,10 @@ impl Hooks for UniversalViewer {
             cache.tick += 1;
             cache.tick
         });
+        // Texture transfer is isolated from the other expensive callbacks.
+        if with_cache(|cache| cache.upload_one(host)) {
+            return;
+        }
         // Controls may have rebound a key.
         if tick % 20 == 1 || BOUND.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
             refresh_keys(&*host);
@@ -2083,16 +2090,6 @@ impl Hooks for UniversalViewer {
                 if due {
                     cache.requested.insert(id, tick);
                     asks.push(id);
-                }
-            }
-            if cache.generation > cache.uploaded
-                && tick.saturating_sub(cache.last_upload) >= UPLOAD_EVERY
-                && host.mod_image(ATLAS as u32, ATLAS as u32, &cache.atlas)
-            {
-                cache.uploaded = cache.generation;
-                cache.last_upload = tick;
-                for map in cache.maps.values_mut() {
-                    map.shown = true;
                 }
             }
             asks
