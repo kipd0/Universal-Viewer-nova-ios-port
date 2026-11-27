@@ -423,23 +423,13 @@ const PLAIN_OTHER: u32 = 0x6E_4C9E;
 
 /// The colour of `item` if it is `minecraft:<dye>_<kind>`, else `plain` when it is
 /// `minecraft:<kind>` itself, else `other`.
-fn color_of(host: &dyn ClientHost, item: ItemKey, kind: &str, plain: u32, other: u32) -> u32 {
-    let is = |id: &str| {
-        Identifier::parse(id)
-            .ok()
-            .and_then(|id| host.item_key(&id))
-            .is_some_and(|key| key == item)
-    };
-    for (dye, rgb) in DYES {
-        if is(&format!("minecraft:{dye}_{kind}")) {
-            return rgb;
-        }
-    }
-    if is(&format!("minecraft:{kind}")) {
-        plain
-    } else {
-        other
-    }
+// Item keys are stable for the registered mod. Avoid repeated registry crossings in hooks.
+static SHULKER_COLORS: OnceLock<HashMap<ItemKey, u32>> = OnceLock::new();
+static BUNDLE_COLORS: OnceLock<HashMap<ItemKey, u32>> = OnceLock::new();
+
+fn color_of(_host: &dyn ClientHost, item: ItemKey, kind: &str, _plain: u32, other: u32) -> u32 {
+    let colors = if kind == "shulker_box" { SHULKER_COLORS.get() } else { BUNDLE_COLORS.get() };
+    colors.and_then(|map| map.get(&item)).copied().unwrap_or(other)
 }
 
 /// The stack's component patch as one NBT compound to look entries up in.
@@ -1015,6 +1005,8 @@ fn draw_torn_frame(draw: &mut dyn DrawContext, fx: f32, fy: f32, size: f32) {
     let blocks = (size / 2.0) as u32;
     let last = blocks - 1;
     for by in 0..blocks {
+        let mut run_start = 0;
+        let mut run_color = 0;
         for bx in 0..blocks {
             let sides = [
                 (0, bx, by),
@@ -1033,12 +1025,18 @@ fn draw_torn_frame(draw: &mut dyn DrawContext, fx: f32, fy: f32, size: f32) {
                     color = FRAME_RIM;
                 }
             }
-            if color != 0 {
-                draw.fill(
-                    [fx + bx as f32 * 2.0, fy + by as f32 * 2.0, 2.0, 2.0],
-                    color,
-                );
+            if color != run_color {
+                if run_color != 0 {
+                    draw.fill([fx + run_start as f32 * 2.0, fy + by as f32 * 2.0,
+                        (bx - run_start) as f32 * 2.0, 2.0], run_color);
+                }
+                run_start = bx;
+                run_color = color;
             }
+        }
+        if run_color != 0 {
+            draw.fill([fx + run_start as f32 * 2.0, fy + by as f32 * 2.0,
+                (blocks - run_start) as f32 * 2.0, 2.0], run_color);
         }
     }
 }
@@ -1208,34 +1206,46 @@ struct ScanState {
 }
 
 static SCAN: Mutex<Option<ScanState>> = Mutex::new(None);
-/// The tick to read the whole menu at (0: none pending), set by clicks and keys.
+/// The tick to restart the incremental scan at (0: none pending), set by clicks and keys.
 static RESCAN_AT: AtomicU64 = AtomicU64::new(0);
 /// The tick a screen last drew its foreground.
 static SCREEN_SEEN: AtomicU64 = AtomicU64::new(0);
-/// Slots read per tick on the regular round (20 ticks a second).
-const SLOTS_PER_TICK: usize = 4;
+/// Keep each interpreted WASM hook bounded, even immediately after joining or opening a menu.
+const SLOTS_PER_TICK: usize = 1;
+static WORLD_JOIN_TICK: AtomicU64 = AtomicU64::new(0);
 
 fn local_menu(host: &dyn ClientHost) -> Option<mod_api::MenuRef> {
     let player = host.local_player()?;
     player.container_menu(host as &dyn mod_api::Host)
 }
 
-/// One tick of reading: a few slots, or all of them right after a click or a screen opening.
+/// One tick of reading: at most one slot, including immediately after a screen opening.
 /// With no screen open only the hotbar is read, the one place maps show then.
 fn scan_step(host: &dyn ClientHost, tick: u64) {
     let Some(menu) = local_menu(host) else {
         *SCAN.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        WORLD_JOIN_TICK.store(0, Ordering::Relaxed);
         return;
     };
+    let joined = WORLD_JOIN_TICK.load(Ordering::Relaxed);
+    if joined == 0 {
+        WORLD_JOIN_TICK.store(tick, Ordering::Relaxed);
+        return;
+    }
+    // Let the world and its inventory settle before reading stacks on the interpreter.
+    if tick.saturating_sub(joined) < 20 {
+        return;
+    }
     let read = host as &dyn mod_api::Host;
     let Some(menu_slots) = menu.slot_count(read) else {
         return;
     };
     let holders = slot_marks(host) != (false, false);
-    let screen_open = tick.saturating_sub(SCREEN_SEEN.load(Ordering::Relaxed)) <= 2;
+    let seen = SCREEN_SEEN.load(Ordering::Relaxed);
+    let screen_open = seen != 0 && tick.saturating_sub(seen) <= 2;
     let rescan_at = RESCAN_AT.load(Ordering::Relaxed);
-    let mut whole = rescan_at != 0 && tick >= rescan_at;
-    if whole {
+    let mut restart = rescan_at != 0 && tick >= rescan_at;
+    if restart {
         RESCAN_AT.store(0, Ordering::Relaxed);
     }
     let mut guard = SCAN.lock().unwrap_or_else(|p| p.into_inner());
@@ -1251,16 +1261,16 @@ fn scan_step(host: &dyn ClientHost, tick: u64) {
         state.menu_slots = menu_slots;
         state.cursor = 0;
         state.found.clear();
-        whole = true;
+        restart = true;
     }
-    if screen_open && !state.screen_open {
-        whole = true;
+    if screen_open != state.screen_open {
+        restart = true;
     }
     let query = current_query();
     if query != state.searched {
         state.searched = query.clone();
         state.hits.clear();
-        whole = true;
+        restart = true;
     }
     let searching = screen_open && !query.is_empty();
     state.screen_open = screen_open;
@@ -1279,7 +1289,10 @@ fn scan_step(host: &dyn ClientHost, tick: u64) {
     if len == 0 {
         return;
     }
-    let budget = if whole { len } else { SLOTS_PER_TICK.min(len) };
+    if restart {
+        state.cursor = 0;
+    }
+    let budget = SLOTS_PER_TICK.min(len);
     for _ in 0..budget {
         let slot = range.start + state.cursor % len;
         state.cursor = (state.cursor + 1) % len;
@@ -1315,7 +1328,7 @@ fn scan_step(host: &dyn ClientHost, tick: u64) {
     }
 }
 
-/// Reads the menu again soon: now, and once more after the server's slot update.
+/// Restarts a bounded sweep after the server's slot update.
 fn rescan_soon(tick: u64) {
     RESCAN_AT.store(tick + 3, Ordering::Relaxed);
 }
@@ -1782,37 +1795,44 @@ fn aimed_block_is(host: &dyn ClientHost, path: &str) -> bool {
     }
 }
 
-/// While an ender chest is open, reads its slots every few ticks.
+/// Keep a partial snapshot until a bounded sweep of the ender chest is complete.
+#[derive(Default)]
+struct EnderScan {
+    owner: String,
+    own: usize,
+    cursor: usize,
+    slots: Vec<(usize, ItemStack)>,
+}
+static ENDER_SCAN: Mutex<Option<EnderScan>> = Mutex::new(None);
+
 fn remember_ender(host: &dyn ClientHost, tick: u64) {
-    if tick.saturating_sub(ENDER_SEEN.load(Ordering::Relaxed)) > 2 || tick % 5 != 0 {
+    let seen = ENDER_SEEN.load(Ordering::Relaxed);
+    if seen == 0 || tick.saturating_sub(seen) > 2 {
+        *ENDER_SCAN.lock().unwrap_or_else(|p| p.into_inner()) = None;
         return;
     }
-    let Some(owner) = ender_owner(host) else {
-        return;
-    };
-    let Some(menu) = local_menu(host) else {
-        return;
-    };
+    let Some(owner) = ender_owner(host) else { return; };
+    let Some(menu) = local_menu(host) else { return; };
     let read = host as &dyn mod_api::Host;
-    // The chest's own slots come first, the player's 36 after them.
-    let Some(total) = menu.slot_count(read) else {
-        return;
-    };
+    let Some(total) = menu.slot_count(read) else { return; };
     let own = total.saturating_sub(36);
-    if own == 0 || own % COLUMNS != 0 || own > 54 {
-        return;
+    if own == 0 || own % COLUMNS != 0 || own > 54 { return; }
+    let mut guard = ENDER_SCAN.lock().unwrap_or_else(|p| p.into_inner());
+    let state = guard.get_or_insert_with(EnderScan::default);
+    if state.owner != owner || state.own != own {
+        *state = EnderScan { owner, own, ..EnderScan::default() };
     }
-    let mut slots = Vec::new();
-    for slot in 0..own {
-        if let Some(Some(stack)) = menu.slot(read, slot) {
-            slots.push((slot, stack));
-        }
+    let slot = state.cursor;
+    if let Some(Some(stack)) = menu.slot(read, slot) {
+        state.slots.push((slot, stack));
     }
-    ENDER
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(owner, slots);
+    state.cursor += 1;
+    if state.cursor == own {
+        ENDER.lock().unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(state.owner.clone(), std::mem::take(&mut state.slots));
+        state.cursor = 0;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1855,12 +1875,12 @@ fn aimed_shulker(host: &dyn ClientHost) -> Option<u32> {
 /// The open placed shulker box's panel (its top left) and tint: the screen of a shulker box menu,
 /// or of a 3-row chest-sized menu while the crosshair is on a shulker box.
 fn shulker_screen(host: &dyn ClientHost, screen: &ScreenView<'_>) -> Option<([f32; 2], u32)> {
-    let color =
-        aimed_shulker(host).or_else(|| *OPENED.lock().unwrap_or_else(|p| p.into_inner()))?;
     let shulker_menu = screen.menu == Some("minecraft:shulker_box");
     if !shulker_menu && screen.slots != 63 {
         return None;
     }
+    let color =
+        aimed_shulker(host).or_else(|| *OPENED.lock().unwrap_or_else(|p| p.into_inner()))?;
     let [x, y, w, h] = screen.rect;
     let at = if (w - SCREEN_W).abs() <= 0.5 && (h - SCREEN_H).abs() <= 0.5 {
         [x, y]
@@ -1975,12 +1995,24 @@ impl Hooks for UniversalViewer {
         );
         let mut shulkers = HashSet::new();
         let mut bundles = HashSet::new();
-        shulkers.insert(r.item_key("minecraft:shulker_box"));
-        bundles.insert(r.item_key("minecraft:bundle"));
-        for (dye, _) in DYES {
-            shulkers.insert(r.item_key(&format!("minecraft:{dye}_shulker_box")));
-            bundles.insert(r.item_key(&format!("minecraft:{dye}_bundle")));
+        let mut shulker_colors = HashMap::new();
+        let mut bundle_colors = HashMap::new();
+        let shulker = r.item_key("minecraft:shulker_box");
+        let bundle = r.item_key("minecraft:bundle");
+        shulkers.insert(shulker);
+        bundles.insert(bundle);
+        shulker_colors.insert(shulker, PLAIN_SHULKER);
+        bundle_colors.insert(bundle, PLAIN_BUNDLE);
+        for (dye, rgb) in DYES {
+            let shulker = r.item_key(&format!("minecraft:{dye}_shulker_box"));
+            let bundle = r.item_key(&format!("minecraft:{dye}_bundle"));
+            shulkers.insert(shulker);
+            bundles.insert(bundle);
+            shulker_colors.insert(shulker, rgb);
+            bundle_colors.insert(bundle, rgb);
         }
+        let _ = SHULKER_COLORS.set(shulker_colors);
+        let _ = BUNDLE_COLORS.set(bundle_colors);
         let _ = SHULKERS.set(shulkers);
         let _ = ENDER_CHEST.set(r.item_key("minecraft:ender_chest"));
         let _ = BUNDLES.set(bundles);
@@ -2001,9 +2033,17 @@ impl Hooks for UniversalViewer {
         if tick % 20 == 1 || BOUND.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
             refresh_keys(&*host);
         }
-        // The open menu's maps: a few slots each tick, all of them after a click.
-        scan_step(&*host, tick);
-        remember_ender(&*host, tick);
+        // Never scan both menus in a single interpreted tick. Keep the ender snapshot
+        // incremental, and continue the ordinary menu scan on alternate ticks.
+        let ender_seen = ENDER_SEEN.load(Ordering::Relaxed);
+        if ender_seen != 0 && tick.saturating_sub(ender_seen) <= 2 && tick % 2 == 0 {
+            remember_ender(&*host, tick);
+        } else {
+            if ender_seen == 0 || tick.saturating_sub(ender_seen) > 2 {
+                *ENDER_SCAN.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            }
+            scan_step(&*host, tick);
+        }
         let asks = with_cache(|cache| {
             let hovered = cache.hovered.take();
             let on_slots = std::mem::take(&mut cache.on_slots);
@@ -2146,7 +2186,9 @@ impl Hooks for UniversalViewer {
         event: &mut ScreenRenderForegroundEvent<'_>,
     ) {
         let tick = with_cache(|cache| cache.tick);
-        SCREEN_SEEN.store(tick, Ordering::Relaxed);
+        if event.screen.menu.is_some() || event.screen.id == "inventory" || event.screen.id == "creative" {
+            SCREEN_SEEN.store(tick, Ordering::Relaxed);
+        }
         if is_ender_screen(host, event.screen) {
             ENDER_SEEN.store(tick, Ordering::Relaxed);
         }
@@ -2449,6 +2491,9 @@ impl Hooks for UniversalViewer {
 
     /// Leaving the screen unlocks its panel.
     fn screen_closing(&self, _: &dyn ClientHost, _: &mut ScreenClosingEvent<'_>) {
+        SCREEN_SEEN.store(0, Ordering::Relaxed);
+        ENDER_SEEN.store(0, Ordering::Relaxed);
+        *ENDER_SCAN.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *SEARCH.lock().unwrap_or_else(|p| p.into_inner()) = None;
         set_query("");
         unlock();
